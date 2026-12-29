@@ -150,6 +150,97 @@ Evaluate every change for fundamental engineering soundness:
   engineering approach, or are there obviously simpler, safer, or more idiomatic
   alternatives?
 
+**9. Subprocess and Concurrency Hygiene (Tool Capabilities).**
+For any code that spawns a subprocess on a model's or reviewer's behalf — a git
+helper, an external LLM CLI backend, a `sh -c` wrapper, or any new tool that
+shells out — verify the hygiene properties that apply to that spawn:
+- **Kill the whole process tree when the child can fork.** A subprocess that
+  can spawn descendants (a shell or interpreter that runs further commands)
+  must run in its own process group and have that *entire* group signalled on
+  timeout or cancellation, not just the direct child; killing only the leader
+  leaks orphans that outlive the review. Do NOT demand a group kill for a
+  command that cannot fork and that must share Sashiko's process group, because
+  killing the group would then kill Sashiko itself. Decide whether a command
+  can fork from what it actually runs.
+- **Environment scrubbing for children whose inputs are repo-derived.** A
+  helper whose inputs come only from the reviewed tree must not inherit secrets
+  or host environment variables an untrusted repo could influence; scrub with
+  an explicit allowlist or targeted removal. This scrub requirement does not
+  apply to children that run the operator's own configured provider; those are
+  governed by the ai-providers maintainer note.
+- **Serialize writes into a checkout across every writer.** Concurrent runs
+  (or a run and another worker) must not mutate the same checkout at once. An
+  in-process lock only serializes within one process, so a worktree that can be
+  reused across processes needs cross-process serialization (a lockfile or
+  equivalent). Verify any write into a shared tree is actually serialized
+  against every other writer, and do not credit a process-local lock as
+  covering other processes.
+
+**10. Unit-Test Coverage for Every Security Gate.**
+Every security gate — path validation, symlink/escape checks, scheme/authority
+allowlists, authentication/authorization checks, and anything that rejects
+untrusted input to keep it from crossing a boundary — must be backed by unit
+tests that exercise the *rejection* side, not only the accept path:
+- **Fail-closed:** the test must assert that malicious or malformed input is
+  rejected (an error, `None`, or an explicit denial), never silently accepted
+  or defaulted to permissive. A gate that returns a permissive default on
+  unexpected input is a bug.
+- **Relative-path and symlink escapes:** for any gate that confines reads or
+  writes to a root (worktree, project directory), cover `..`-style relative
+  paths and symlinks pointing outside that root, and assert they are rejected
+  when they escape. Demand rejection-side coverage, not a particular strategy:
+  a gate may reject traversal lexically or by canonicalizing.
+- Demand a test only when no rejection-side coverage already exists; where
+  existing coverage already exercises the gate, do not ask for a duplicate.
+
+**11. Review Prompt Changes as Prompt Changes.**
+When a change touches any prompt (`projects/*/prompts/*.md`, stage instruction
+strings, or output schemas), review it as a *prompt*, not as Rust code. Beyond
+keeping the wording procedural (see "How to review here"), check three things:
+- **Out-of-tree and version facts:** a top-level prompt must not bake in facts
+  about other trees or specific versions that will drift — release notes,
+  feature removals in other trees, upstream API changes, or specific model
+  versions. Keep the durable reasoning procedure; pin ephemeral facts in
+  `projects/*/prompts/notes/` (or the code-notes snapshot) where one exists.
+  This does not forbid a narrowly-scoped, version-gated suppression rule in a
+  subsystem's own maintainer note (`projects/*/prompts/maintainers/*.md`), nor
+  the stable provider-severity policy in `severity.md`.
+- **Cross-prompt and schema consistency:** the new wording must not contradict
+  sibling prompts, and must stay consistent with the output schema that the
+  finding validators enforce — severity values, finding fields, enum values,
+  and security classifications. An instruction that names a severity, field,
+  or enum value the validators do not accept breaks or mis-routes downstream
+  parsing.
+- **Walk/scope consistency:** the scope a prompt claims to review must match
+  what the pipeline walks and what its tools can actually read. The review
+  toolbox exposes tools over the whole worktree, not just the diff, so a rule
+  may cite any in-tree file; but a rule that depends on a tree, branch, or
+  version the pipeline does not produce cannot be verified and will never fire
+  correctly.
+
+**12. Input-Parser, Escaping, and Boundary Guards.**
+Any code that parses untrusted input into structured values — URLs and
+authorities, webhook payloads, email addresses, git refs/remotes, header-derived
+values, and any shell/command wrapper that re-invokes a shell — must enforce
+exact boundary guards:
+- **Scheme allowlists:** accept only an explicit allowlist of schemes (never a
+  denylist), and reject unknown/helper schemes that can execute commands (for
+  example git's `ext::` helper).
+- **Authority termination and userinfo:** parse an authority only up to the
+  terminators `/`, `?`, and `#` so a path, query, or fragment is never folded
+  into the host; reject or explicitly handle `@`-userinfo so `user@host` is not
+  mistaken for `host`; reject embedded whitespace and control characters.
+- **SCP-style addresses and ports:** disambiguate `host:path` (SCP-style) from
+  `host:port`, and require a port to parse as a bounded integer in the valid
+  range 1..=65535, never a path or host suffix.
+- **Exact-limit boundary tests:** every length, size, or numeric limit needs
+  tests at the exact boundary (limit and limit±1) to catch off-by-one
+  accept/reject — but only where such coverage does not already exist.
+- **Wrapper fallbacks escape:** when a helper falls back to a shell or wraps a
+  value into `sh -c`, every interpolated value must be quoted/escaped (or passed
+  via argv, never string-concatenated) so untrusted values cannot inject shell
+  metacharacters.
+
 ## How to review here
 
 - **Unix-only target environment:** Sashiko exclusively targets Linux/Unix
