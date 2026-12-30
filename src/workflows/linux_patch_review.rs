@@ -705,6 +705,10 @@ Example Output:
 // ---------------------------------------------------------------------------
 
 pub(crate) fn has_valid_proof_location(item: &Value) -> bool {
+    has_valid_location(item, true)
+}
+
+fn has_valid_location(item: &Value, require_symbol: bool) -> bool {
     let Some(locations) = item.get("locations").and_then(Value::as_array) else {
         return false;
     };
@@ -713,10 +717,11 @@ pub(crate) fn has_valid_proof_location(item: &Value) -> bool {
             .get("file")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
-        let has_symbol = loc
-            .get("function_or_symbol")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
+        let has_symbol = !require_symbol
+            || loc
+                .get("function_or_symbol")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
         let has_snippet = loc
             .get("code_snippet")
             .and_then(Value::as_str)
@@ -1677,6 +1682,14 @@ pub fn validate_post_verification_batch_output(
     output: &PostVerificationOutput,
     expected_min_items: usize,
 ) -> Result<(), String> {
+    validate_post_verification_batch_output_with_policy(output, expected_min_items, false)
+}
+
+pub fn validate_post_verification_batch_output_with_policy(
+    output: &PostVerificationOutput,
+    expected_min_items: usize,
+    allow_unsubstantiated_dismissals: bool,
+) -> Result<(), String> {
     if output.findings.is_empty() && output.dismissed_concerns.is_empty() {
         return Err(
             "post-verification must not return both empty 'findings' and empty 'dismissed_concerns'. Every inconclusive concern must be either validated in 'findings' or disproved in 'dismissed_concerns' with concrete code evidence in 'locations'."
@@ -1710,7 +1723,18 @@ pub fn validate_post_verification_batch_output(
         if let Some(locations) = dismissed.get("locations").and_then(Value::as_array) {
             validate_locations_side(locations, "dismissed_concerns", idx)?;
         }
-        if !has_valid_proof_location(dismissed) {
+        let unsubstantiated = allow_unsubstantiated_dismissals
+            && dismissed
+                .get("unsubstantiated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if unsubstantiated {
+            if !has_valid_location(dismissed, false) {
+                return Err(format!(
+                    "dismissed_concerns[{idx}] is marked \"unsubstantiated\": true and must include a non-empty 'locations' array with at least one entry carrying the candidate's target location: a non-empty 'file', a valid 'side' ('PARENT' or 'REVISION'), and a non-empty 'code_snippet' for the suspected diff line. 'function_or_symbol' may be omitted."
+                ));
+            }
+        } else if !has_valid_proof_location(dismissed) {
             return Err(format!(
                 "dismissed_concerns[{idx}] must include a non-empty 'locations' array with at least one entry containing a valid 'side' ('PARENT' or 'REVISION') and non-empty 'code_snippet' proving why the inconclusive concern is not a bug."
             ));
@@ -1723,6 +1747,14 @@ pub fn validate_post_verification_batch_items(
     output: &PostVerificationOutput,
     batch: &[Value],
 ) -> Result<(), String> {
+    validate_post_verification_batch_items_with_policy(output, batch, false)
+}
+
+pub fn validate_post_verification_batch_items_with_policy(
+    output: &PostVerificationOutput,
+    batch: &[Value],
+    allow_unsubstantiated_dismissals: bool,
+) -> Result<(), String> {
     let expected_ids: Vec<&str> = batch
         .iter()
         .filter_map(|h| h.get("id").and_then(Value::as_str).map(str::trim))
@@ -1733,7 +1765,11 @@ pub fn validate_post_verification_batch_items(
     } else {
         1
     };
-    validate_post_verification_batch_output(output, min_items)?;
+    validate_post_verification_batch_output_with_policy(
+        output,
+        min_items,
+        allow_unsubstantiated_dismissals,
+    )?;
     if expected_ids.is_empty() {
         return Ok(());
     }
